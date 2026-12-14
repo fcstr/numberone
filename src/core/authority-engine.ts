@@ -61,6 +61,36 @@ export interface ArbitrationTriggeredLesson {
   usageEventId?: string;
 }
 
+export const DEFAULT_BRIEF_MAX_BYTES = 6000;
+export const DEFAULT_MCP_MAX_BYTES = 6000;
+
+export interface BriefOptions {
+  /** Hard UTF-8 byte cap for the compiled brief (default: 6000 when compact; Infinity when verbose). */
+  maxBytes?: number;
+  /** When true, emit full uncapped legacy brief with complete rationales and agent listings. */
+  verbose?: boolean;
+  maxLessons?: number;
+  maxDecisions?: number;
+  maxIssues?: number;
+  maxCrashes?: number;
+  maxRecentTriggers?: number;
+  includeAgents?: boolean;
+}
+
+export interface CompactFormatOptions {
+  /** Hard UTF-8 byte cap for serialized compact JSON responses (default: 6000). */
+  maxBytes?: number;
+  workspaceRoot?: string;
+}
+
+function clipCompactText(value: string | undefined | null, maxLen: number): string {
+  if (!value) return '';
+  const clean = value.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  if (maxLen <= 1) return clean.slice(0, maxLen);
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
 export interface ArbitrationResult {
   verdict: ArbitrationVerdict;
   supersedesSessionContext: boolean;
@@ -72,6 +102,271 @@ export interface ArbitrationResult {
   applicableDecisions: DecisionRecord[];
   authoritativeSummary: string;
   recordedEvent?: StreamEvent;
+}
+
+export interface CompactArbitrationResult {
+  verdict: ArbitrationVerdict;
+  supersedesSessionContext: boolean;
+  precedenceOrder: AuthorityLevel[];
+  workspaceRoot?: string;
+  compact: true;
+  conflicts: Array<{
+    level: AuthorityLevel;
+    sourceType: AuthorityConflict['sourceType'];
+    sourceId: string;
+    severity: AuthorityConflict['severity'];
+    message: string;
+    authoritativeGuidance: string;
+  }>;
+  triggeredLessons: Array<{
+    lessonId: string;
+    title: string;
+    source: LessonSourceKind;
+    outcome: LessonTriggerOutcome;
+    severity: LessonRecord['severity'];
+  }>;
+  applicableDirectives: Array<{
+    id: string;
+    title: string;
+    severity: DirectiveRecord['severity'];
+    directive: string;
+    forbiddenPatterns?: string[];
+  }>;
+  relevantLessons: Array<{
+    score: number;
+    reasons: string[];
+    lesson: {
+      id: string;
+      title: string;
+      severity: LessonRecord['severity'];
+      preventionRule: string;
+      resolution?: string;
+      failedApproaches?: string[];
+    };
+  }>;
+  totalRelevantLessons: number;
+  applicableDecisionsCount: number;
+  applicableDecisions: Array<{ id: string; title: string; decision: string }>;
+  authoritativeSummary: string;
+  recordedEventId?: string;
+  recordedEventSeq?: number;
+  truncated?: boolean;
+}
+
+export interface ConsultationRawResult {
+  lessons: LessonMatch[];
+  failedAttempts: WorkspaceProjection['failedAttempts'];
+  activeDirectives: WorkspaceProjection['directives'][string][];
+  unresolvedCrashes: WorkspaceProjection['crashes'];
+  reportedTriggers: Array<{
+    lesson: { id: string; title: string };
+    appliedCount: number;
+    usage?: { surface?: string; outcome?: string };
+  }>;
+}
+
+export interface CompactConsultationResult {
+  workspaceRoot?: string;
+  compact: true;
+  totalLessonsMatched: number;
+  lessons: Array<{
+    score: number;
+    reasons: string[];
+    lesson: {
+      id: string;
+      title: string;
+      severity: LessonRecord['severity'];
+      preventionRule: string;
+      resolution?: string;
+      failedApproaches?: string[];
+    };
+  }>;
+  failedAttempts: Array<{ approach: string; reason: string; seq?: number }>;
+  activeDirectives: Array<{
+    id: string;
+    title: string;
+    severity: DirectiveRecord['severity'];
+    directive: string;
+    forbiddenPatterns?: string[];
+  }>;
+  unresolvedCrashes: Array<{
+    seq: number;
+    command: string;
+    exitCode: number | null;
+    errorSignature: string;
+  }>;
+  reportedTriggers: Array<{
+    lesson: { id: string; title: string };
+    appliedCount: number;
+    surface?: string;
+    outcome?: string;
+  }>;
+  truncated?: boolean;
+}
+
+/**
+ * Formats an ArbitrationResult into a compact, token-budgeted payload (default <= 6 KB)
+ * that eliminates raw SHA-256 event chains, storage manifests, and redundant prose while
+ * preserving verdicts, conflicts, triggered lessons, directives, and top prevention rules.
+ */
+export function formatCompactArbitrationResult(
+  result: ArbitrationResult,
+  options: CompactFormatOptions = {}
+): CompactArbitrationResult {
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes >= 512
+      ? Math.floor(options.maxBytes)
+      : DEFAULT_MCP_MAX_BYTES;
+
+  const compact: CompactArbitrationResult = {
+    verdict: result.verdict,
+    supersedesSessionContext: result.supersedesSessionContext,
+    precedenceOrder: result.precedenceOrder,
+    ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
+    compact: true,
+    conflicts: result.conflicts.slice(0, 8).map((c) => ({
+      level: c.level,
+      sourceType: c.sourceType,
+      sourceId: c.sourceId,
+      severity: c.severity,
+      message: clipCompactText(c.message, 220),
+      authoritativeGuidance: clipCompactText(c.authoritativeGuidance, 260)
+    })),
+    triggeredLessons: result.triggeredLessons.slice(0, 8).map((t) => ({
+      lessonId: t.lessonId,
+      title: clipCompactText(t.title, 140),
+      source: t.source,
+      outcome: t.outcome,
+      severity: t.severity
+    })),
+    applicableDirectives: result.applicableDirectives.slice(0, 8).map((d) => ({
+      id: d.id,
+      title: clipCompactText(d.title, 120),
+      severity: d.severity,
+      directive: clipCompactText(d.directive, 220),
+      ...(d.forbiddenPatterns.length > 0 ? { forbiddenPatterns: d.forbiddenPatterns.slice(0, 5) } : {})
+    })),
+    relevantLessons: result.relevantLessons.slice(0, 5).map((m) => ({
+      score: m.score,
+      reasons: m.reasons.slice(0, 3).map((r) => clipCompactText(r, 120)),
+      lesson: {
+        id: m.lesson.id,
+        title: clipCompactText(m.lesson.title, 140),
+        severity: m.lesson.severity,
+        preventionRule: clipCompactText(m.lesson.preventionRule, 220),
+        ...(m.lesson.resolution ? { resolution: clipCompactText(m.lesson.resolution, 160) } : {}),
+        ...(m.lesson.failedApproaches.length > 0
+          ? { failedApproaches: m.lesson.failedApproaches.slice(0, 3).map((fa) => clipCompactText(fa, 140)) }
+          : {})
+      }
+    })),
+    totalRelevantLessons: result.relevantLessons.length,
+    applicableDecisionsCount: result.applicableDecisions.length,
+    applicableDecisions: result.applicableDecisions.slice(-5).map((dec) => ({
+      id: dec.id,
+      title: clipCompactText(dec.title, 110),
+      decision: clipCompactText(dec.decision, 150)
+    })),
+    authoritativeSummary: clipCompactText(result.authoritativeSummary, 1000),
+    ...(result.recordedEvent
+      ? { recordedEventId: result.recordedEvent.id, recordedEventSeq: result.recordedEvent.seq }
+      : {})
+  };
+
+  const byteLen = () => Buffer.byteLength(JSON.stringify(compact), 'utf8');
+  if (byteLen() > maxBytes) {
+    compact.truncated = true;
+    while (compact.applicableDecisions.length > 0 && byteLen() > maxBytes) {
+      compact.applicableDecisions.pop();
+    }
+    if (byteLen() > maxBytes && compact.authoritativeSummary.length > 320) {
+      compact.authoritativeSummary = clipCompactText(compact.authoritativeSummary, 320);
+    }
+    while (compact.relevantLessons.length > 1 && byteLen() > maxBytes) {
+      compact.relevantLessons.pop();
+    }
+    while (compact.applicableDirectives.length > 2 && byteLen() > maxBytes) {
+      compact.applicableDirectives.pop();
+    }
+  }
+  return compact;
+}
+
+/**
+ * Formats a NumberOneAgent.consult() result into a compact, token-budgeted payload (default <= 6 KB)
+ * while preserving top lesson matches, directives, dead-ends, unresolved crashes, and
+ * `reportedTriggers[].lesson.id` compatibility.
+ */
+export function formatCompactConsultationResult(
+  result: ConsultationRawResult,
+  options: CompactFormatOptions = {}
+): CompactConsultationResult {
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes >= 512
+      ? Math.floor(options.maxBytes)
+      : DEFAULT_MCP_MAX_BYTES;
+
+  const compact: CompactConsultationResult = {
+    ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
+    compact: true,
+    totalLessonsMatched: result.lessons.length,
+    lessons: result.lessons.slice(0, 8).map((m) => ({
+      score: m.score,
+      reasons: m.reasons.slice(0, 3).map((r) => clipCompactText(r, 120)),
+      lesson: {
+        id: m.lesson.id,
+        title: clipCompactText(m.lesson.title, 140),
+        severity: m.lesson.severity,
+        preventionRule: clipCompactText(m.lesson.preventionRule, 220),
+        ...(m.lesson.resolution ? { resolution: clipCompactText(m.lesson.resolution, 160) } : {}),
+        ...(m.lesson.failedApproaches.length > 0
+          ? { failedApproaches: m.lesson.failedApproaches.slice(0, 3).map((fa) => clipCompactText(fa, 140)) }
+          : {})
+      }
+    })),
+    failedAttempts: result.failedAttempts.slice(-5).map((fa) => ({
+      approach: clipCompactText(fa.approach, 150),
+      reason: clipCompactText(fa.reason, 180),
+      ...(typeof fa.seq === 'number' ? { seq: fa.seq } : {})
+    })),
+    activeDirectives: result.activeDirectives.slice(0, 8).map((d) => ({
+      id: d.id,
+      title: clipCompactText(d.title, 120),
+      severity: d.severity,
+      directive: clipCompactText(d.directive, 220),
+      ...(d.forbiddenPatterns.length > 0 ? { forbiddenPatterns: d.forbiddenPatterns.slice(0, 5) } : {})
+    })),
+    unresolvedCrashes: result.unresolvedCrashes.slice(-5).map((c) => ({
+      seq: c.seq,
+      command: clipCompactText(c.command, 120),
+      exitCode: c.exitCode,
+      errorSignature: clipCompactText(c.errorSignature, 160)
+    })),
+    reportedTriggers: result.reportedTriggers.slice(0, 10).map((t) => ({
+      lesson: { id: t.lesson.id, title: clipCompactText(t.lesson.title, 120) },
+      appliedCount: t.appliedCount,
+      ...(t.usage?.surface ? { surface: t.usage.surface } : {}),
+      ...(t.usage?.outcome ? { outcome: t.usage.outcome } : {})
+    }))
+  };
+
+  const byteLen = () => Buffer.byteLength(JSON.stringify(compact), 'utf8');
+  if (byteLen() > maxBytes) {
+    compact.truncated = true;
+    while (compact.unresolvedCrashes.length > 1 && byteLen() > maxBytes) {
+      compact.unresolvedCrashes.pop();
+    }
+    while (compact.failedAttempts.length > 1 && byteLen() > maxBytes) {
+      compact.failedAttempts.pop();
+    }
+    while (compact.lessons.length > 2 && byteLen() > maxBytes) {
+      compact.lessons.pop();
+    }
+    while (compact.activeDirectives.length > 2 && byteLen() > maxBytes) {
+      compact.activeDirectives.pop();
+    }
+  }
+  return compact;
 }
 
 function normalizeScopePath(p: string): string {
@@ -680,19 +975,46 @@ export class AuthorityEngine {
     return lines.join('\n');
   }
 
-  public compileAuthoritativeBrief(state: WorkspaceProjection, focusPaths: string[] = []): string {
+  public compileAuthoritativeBrief(
+    state: WorkspaceProjection,
+    focusPaths: string[] = [],
+    options: BriefOptions = {}
+  ): string {
+    const verbose = options.verbose === true;
+    const maxBytes =
+      typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes >= 512
+        ? Math.floor(options.maxBytes)
+        : verbose
+          ? Number.POSITIVE_INFINITY
+          : DEFAULT_BRIEF_MAX_BYTES;
+
+    const maxLessons = options.maxLessons ?? (verbose ? 15 : 8);
+    const maxDecisions = options.maxDecisions ?? (verbose ? 10 : 6);
+    const maxIssues = options.maxIssues ?? (verbose ? 10 : 5);
+    const maxCrashes = options.maxCrashes ?? (verbose ? 5 : 3);
+    const maxRecentTriggers = options.maxRecentTriggers ?? (verbose ? 8 : 3);
+    const includeAgents = options.includeAgents ?? verbose;
+
     const activeDirectives = Object.values(state.directives).filter((d) => d.active);
     const activeLessons = Object.values(state.lessons).filter((l) => !l.supersededBy);
     const openIssues = Object.values(state.issues).filter((i) => i.status !== 'resolved');
     const unresolvedCrashes = state.crashes.filter((c) => !c.resolvedByEventId);
     const activeDecisions = Object.values(state.decisions).filter((d) => d.status === 'active');
+    const activeAgents = Object.values(state.agents ?? {}).filter(
+      (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
+    );
+    const activeTaskStreams = Object.values(state.taskStreams ?? {}).filter(
+      (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
+    );
 
     const cfg = this.store.isInitialized() ? this.store.readConfig() : null;
     const tenant = state.tenant ?? cfg?.tenant ?? null;
     const stream = state.stream ?? cfg?.stream ?? null;
     const categories = state.categories.length > 0 ? state.categories : (cfg?.categories ?? []);
 
-    const lines: string[] = [
+    const fmt = (text: string, limit: number): string => (verbose ? text : clipCompactText(text, limit));
+
+    const headerLines: string[] = [
       `# Number One — System of Record Brief`,
       '',
       `Precedence: SoR Invariants & Directives supersede local session context on conflict.`,
@@ -704,13 +1026,19 @@ export class AuthorityEngine {
             `- Categories (Bridge Groups): ${categories.map((c) => `\`${c.slug}\`${stream?.primaryCategory === c.slug ? ' (primary)' : ''}`).join(', ') || 'none'}`
           ]
         : []),
-      `- Stream Position: seq #${state.lastSeq} (\`${state.lastEventHash.slice(0, 12)}\`)`,
-      `- Branch / Commit: \`${state.currentBranch ?? 'unknown'}\` @ \`${state.lastCommitSha?.slice(0, 8) ?? 'none'}\``,
-      `- Files Tracked: ${Object.values(state.files).filter((f) => f.status === 'exists').length}`,
-      `- Harnesses Observed: ${state.harnessesSeen.join(', ') || 'none'}`,
-      `- Officer KPIs: Engineering=${state.officers.engineering.currentKpiScore ?? 'unmeasured'} | Security=${state.officers.security.currentKpiScore ?? 'unmeasured'} | Bridge=${state.officers.bridge.currentKpiScore ?? 'unmeasured'}`,
+      `- Stream Position: seq #${state.lastSeq} (\`${state.lastEventHash.slice(0, 12)}\`) | Branch: \`${state.currentBranch ?? 'unknown'}\` @ \`${state.lastCommitSha?.slice(0, 8) ?? 'none'}\``,
+      `- Totals: ${activeDirectives.length} directives, ${activeLessons.length} lessons, ${activeDecisions.length} decisions, ${unresolvedCrashes.length} failures, ${openIssues.length} open issues, ${activeAgents.length} active agents`,
+      ...(verbose
+        ? [
+            `- Files Tracked: ${Object.values(state.files).filter((f) => f.status === 'exists').length}`,
+            `- Harnesses Observed: ${state.harnessesSeen.join(', ') || 'none'}`,
+            `- Officer KPIs: Engineering=${state.officers.engineering.currentKpiScore ?? 'unmeasured'} | Security=${state.officers.security.currentKpiScore ?? 'unmeasured'} | Bridge=${state.officers.bridge.currentKpiScore ?? 'unmeasured'}`
+          ]
+        : []),
       ''
     ];
+
+    const sections: string[][] = [];
 
     const installedVersion = getInstalledNumberOneVersion();
     if (
@@ -719,32 +1047,35 @@ export class AuthorityEngine {
         includePrereleases: state.latestRelease.isPrerelease
       })
     ) {
-      lines.push(`## Number One Update Available`);
-      lines.push(
-        `- **Release \`v${state.latestRelease.version}\`** (installed: \`v${installedVersion}\`, channel: \`${state.latestRelease.npmTag}\`)`
-      );
-      lines.push(`  - Upgrade: \`${state.latestRelease.installCommand}\``);
+      const upd: string[] = [
+        `## Number One Update Available`,
+        `- **Release \`v${state.latestRelease.version}\`** (installed: \`v${installedVersion}\`, channel: \`${state.latestRelease.npmTag}\`)`,
+        `  - Upgrade: \`${state.latestRelease.installCommand}\``
+      ];
       if (state.latestRelease.releaseUrl) {
-        lines.push(`  - Release Notes: ${state.latestRelease.releaseUrl}`);
+        upd.push(`  - Release Notes: ${state.latestRelease.releaseUrl}`);
       }
-      lines.push('');
+      upd.push('');
+      sections.push(upd);
     }
 
     if (activeDirectives.length > 0) {
-      lines.push(`## Active Directives (${activeDirectives.length})`);
+      const dirLines: string[] = [`## Active Directives (${activeDirectives.length})`];
       for (const d of activeDirectives) {
-        lines.push(`- **[${d.severity} | ${d.issuedBy}] ${d.title}**: ${d.directive}`);
+        dirLines.push(`- **[${d.severity} | ${d.issuedBy}] ${fmt(d.title, 120)}**: ${fmt(d.directive, 240)}`);
         if (d.forbiddenPatterns.length > 0) {
-          lines.push(`  - Forbidden: \`${d.forbiddenPatterns.join('`, `')}\``);
+          const pats = verbose ? d.forbiddenPatterns : d.forbiddenPatterns.slice(0, 5);
+          dirLines.push(`  - Forbidden: \`${pats.join('`, `')}\``);
         }
       }
-      lines.push('');
+      dirLines.push('');
+      sections.push(dirLines);
     }
 
     const usageCounts = state.lessonUsageCounts ?? {};
     const coreInvariants = getInstitutionalLessons();
     if (coreInvariants.length > 0) {
-      lines.push(`## Core Number One Invariants (${coreInvariants.length})`);
+      const invLines: string[] = [`## Core Number One Invariants (${coreInvariants.length})`];
       for (const inv of coreInvariants) {
         const count =
           Object.prototype.hasOwnProperty.call(usageCounts, inv.id) &&
@@ -752,10 +1083,11 @@ export class AuthorityEngine {
             ? usageCounts[inv.id]!
             : 0;
         const triggeredNote = count > 0 ? ` *(triggered ${count}x)*` : '';
-        lines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}** (\`${inv.id}\`)${triggeredNote}`);
-        lines.push(`  - Prevention Rule: ${inv.preventionRule}`);
+        invLines.push(`- **[L1 | ${inv.severity.toUpperCase()}] ${inv.title}** (\`${inv.id}\`)${triggeredNote}`);
+        invLines.push(`  - Prevention Rule: ${fmt(inv.preventionRule, 200)}`);
       }
-      lines.push('');
+      invLines.push('');
+      sections.push(invLines);
     }
 
     const coreTitleKeys = new Set(coreInvariants.map((c) => normalizeLessonKey(c.title)));
@@ -765,84 +1097,138 @@ export class AuthorityEngine {
             .findRelevantLessons(state, { targetPaths: focusPaths })
             .map((m) => m.lesson)
             .filter((l) => !coreTitleKeys.has(normalizeLessonKey(l.title)))
-        : activeLessons.slice(-15);
+            .slice(0, maxLessons)
+        : activeLessons.slice(-maxLessons);
 
     if (relevantLessons.length > 0) {
-      lines.push(`## Lessons Learned (${relevantLessons.length}/${activeLessons.length})`);
+      const lessonLines: string[] = [`## Lessons Learned (${relevantLessons.length}/${activeLessons.length})`];
       for (const l of relevantLessons) {
         const usedNote = l.appliedCount > 0 ? `, triggered ${l.appliedCount}x` : '';
-        lines.push(`- **${l.title}** (\`${l.id}\`) [${l.severity}${l.verified ? ', verified' : ''}${usedNote}]`);
-        lines.push(`  - Prevention Rule: ${l.preventionRule}`);
+        lessonLines.push(
+          `- **${fmt(l.title, 130)}** (\`${l.id}\`) [${l.severity}${l.verified ? ', verified' : ''}${usedNote}]`
+        );
+        lessonLines.push(`  - Prevention Rule: ${fmt(l.preventionRule, 200)}`);
         if (l.failedApproaches.length > 0) {
-          lines.push(`  - Failed Approaches: ${l.failedApproaches.join('; ')}`);
+          const failed = verbose
+            ? l.failedApproaches.join('; ')
+            : clipCompactText(l.failedApproaches.slice(0, 2).join('; '), 160);
+          lessonLines.push(`  - Failed Approaches: ${failed}`);
         }
       }
-      lines.push('');
-    }
-
-    const recentUsages = Array.isArray(state.lessonUsages) ? state.lessonUsages.slice(-8) : [];
-    if (recentUsages.length > 0) {
-      lines.push(`## Recent Lesson Triggers (${state.lessonUsages.length})`);
-      for (const u of [...recentUsages].reverse()) {
-        lines.push(
-          `- [#${u.seq}] **${u.lessonTitle}** (\`${u.lessonId}\`) [${u.surface} | ${u.outcome}]: ${u.context.slice(0, 180)}`
-        );
-      }
-      lines.push('');
-    }
-
-    if (activeDecisions.length > 0) {
-      lines.push(`## Active Decisions (${activeDecisions.length})`);
-      for (const dec of activeDecisions.slice(-10)) {
-        lines.push(`- **${dec.title}**: ${dec.decision} *(Rationale: ${dec.rationale})*`);
-      }
-      lines.push('');
+      lessonLines.push('');
+      sections.push(lessonLines);
     }
 
     if (unresolvedCrashes.length > 0) {
-      lines.push(`## Unresolved Failures (${unresolvedCrashes.length})`);
-      for (const c of unresolvedCrashes.slice(-5)) {
-        lines.push(`- [seq #${c.seq}] \`${c.command}\` (exit ${c.exitCode ?? 'null'}): ${c.errorSignature}`);
+      const crashLines: string[] = [`## Unresolved Failures (${unresolvedCrashes.length})`];
+      for (const c of unresolvedCrashes.slice(-maxCrashes)) {
+        crashLines.push(
+          `- [seq #${c.seq}] \`${fmt(c.command, 100)}\` (exit ${c.exitCode ?? 'null'}): ${fmt(c.errorSignature, 140)}`
+        );
       }
-      lines.push('');
+      crashLines.push('');
+      sections.push(crashLines);
+    }
+
+    if (activeDecisions.length > 0) {
+      const decLines: string[] = [`## Active Decisions (${activeDecisions.length})`];
+      for (const dec of activeDecisions.slice(-maxDecisions)) {
+        if (verbose) {
+          decLines.push(`- **${dec.title}**: ${dec.decision} *(Rationale: ${dec.rationale})*`);
+        } else {
+          decLines.push(`- **${fmt(dec.title, 100)}**: ${fmt(dec.decision, 160)}`);
+        }
+      }
+      decLines.push('');
+      sections.push(decLines);
+    }
+
+    const recentUsages = Array.isArray(state.lessonUsages) ? state.lessonUsages.slice(-maxRecentTriggers) : [];
+    if (recentUsages.length > 0) {
+      const trigLines: string[] = [`## Recent Lesson Triggers (${state.lessonUsages.length})`];
+      for (const u of [...recentUsages].reverse()) {
+        trigLines.push(
+          `- [#${u.seq}] **${fmt(u.lessonTitle, 90)}** (\`${u.lessonId}\`) [${u.surface} | ${u.outcome}]: ${fmt(u.context, verbose ? 180 : 120)}`
+        );
+      }
+      trigLines.push('');
+      sections.push(trigLines);
     }
 
     if (openIssues.length > 0) {
-      lines.push(`## Open Issues (${openIssues.length})`);
-      for (const issue of openIssues.slice(-10)) {
-        lines.push(`- **[${issue.priority} | ${issue.kind}] ${issue.title}** (${issue.status})`);
+      const issueLines: string[] = [`## Open Issues (${openIssues.length})`];
+      for (const issue of openIssues.slice(-maxIssues)) {
+        issueLines.push(`- **[${issue.priority} | ${issue.kind}] ${fmt(issue.title, 120)}** (${issue.status})`);
       }
-      lines.push('');
+      issueLines.push('');
+      sections.push(issueLines);
     }
 
-    const activeAgents = Object.values(state.agents ?? {}).filter(
-      (a) => a.status === 'starting' || a.status === 'running' || a.status === 'idle'
-    );
-    const activeTaskStreams = Object.values(state.taskStreams ?? {}).filter(
-      (t) => t.status === 'queued' || t.status === 'running' || t.status === 'blocked'
-    );
-
-    if (activeAgents.length > 0 || activeTaskStreams.length > 0) {
-      lines.push(
+    if (includeAgents && (activeAgents.length > 0 || activeTaskStreams.length > 0)) {
+      const agentLines: string[] = [
         `## Active Agents & Task Streams (${activeAgents.length} agent(s), ${activeTaskStreams.length} task stream(s))`
-      );
+      ];
       for (const a of activeAgents.slice(-10)) {
         const parentNote = a.parentAgentId ? `, parent: \`${a.parentAgentId}\`` : '';
         const taskNote = a.taskStreamId ? `, task: \`${a.taskStreamId}\`` : '';
-        lines.push(
+        agentLines.push(
           `- **Agent \`${a.id}\`** (${a.name}, role: \`${a.role}\`, kind: \`${a.kind}\`, harness: \`${a.harness}\`, status: \`${a.status}\`${parentNote}${taskNote})`
         );
       }
       for (const t of activeTaskStreams.slice(-10)) {
         const pct = t.progressPct !== undefined ? `, ${t.progressPct}%` : '';
         const parentNote = t.parentTaskStreamId ? `, parent: \`${t.parentTaskStreamId}\`` : '';
-        lines.push(
+        agentLines.push(
           `- **Task Stream \`${t.id}\`** [${t.kind} | ${t.status}${pct}]: ${t.title} *(agent: \`${t.agentId}\`${parentNote})*`
         );
       }
-      lines.push('');
+      agentLines.push('');
+      sections.push(agentLines);
     }
 
-    return lines.join('\n');
+    if (!Number.isFinite(maxBytes)) {
+      return [...headerLines, ...sections.flat()].join('\n');
+    }
+
+    // Enforce strict UTF-8 byte budget in section priority order so brief stays inline without disk spills
+    const truncationNote = `_… truncated to ${maxBytes}B budget (use \`verbose: true\` or \`consult_number_one\` for full details)._`;
+    const reserveBytes = Buffer.byteLength('\n' + truncationNote, 'utf8');
+    const out: string[] = [...headerLines];
+    let usedBytes = Buffer.byteLength(out.join('\n'), 'utf8');
+    let truncated = false;
+
+    for (const section of sections) {
+      if (section.length === 0) continue;
+      const sectionHeading = section[0]!;
+      const headingBytes = Buffer.byteLength('\n' + sectionHeading, 'utf8');
+      if (usedBytes + headingBytes + reserveBytes > maxBytes) {
+        truncated = true;
+        break;
+      }
+      let addedHeading = false;
+      for (let i = 1; i < section.length; i++) {
+        const line = section[i]!;
+        const lineBytes = Buffer.byteLength('\n' + line, 'utf8');
+        const needed = (addedHeading ? 0 : headingBytes) + lineBytes;
+        if (usedBytes + needed + reserveBytes > maxBytes) {
+          truncated = true;
+          break;
+        }
+        if (!addedHeading) {
+          out.push(sectionHeading);
+          usedBytes += headingBytes;
+          addedHeading = true;
+        }
+        out.push(line);
+        usedBytes += lineBytes;
+      }
+      if (truncated) break;
+    }
+
+    if (truncated) {
+      out.push(truncationNote);
+    }
+
+    return out.join('\n');
   }
 }

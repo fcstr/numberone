@@ -43,7 +43,8 @@ import {
 import {
   ArbitrationProposal,
   ArbitrationResult,
-  AuthorityEngine
+  AuthorityEngine,
+  BriefOptions
 } from '../core/authority-engine.js';
 import { buildWorkspaceDocumentary, WorkspaceDocumentary } from '../core/documentary.js';
 import {
@@ -974,8 +975,8 @@ export class NumberOneAgent {
     return result;
   }
 
-  public getAuthoritativeBrief(focusPaths: string[] = []): string {
-    return this.authority.compileAuthoritativeBrief(this.getState(), focusPaths);
+  public getAuthoritativeBrief(focusPaths: string[] = [], options?: BriefOptions): string {
+    return this.authority.compileAuthoritativeBrief(this.getState(), focusPaths, options);
   }
 
   public buildDocumentary(): WorkspaceDocumentary {

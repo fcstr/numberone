@@ -2457,7 +2457,12 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
 
     case 'brief': {
       if (!requireInitialized(agent, workspace, asJson)) return 1;
-      const brief = agent.getAuthoritativeBrief(flagList(flags, 'paths'));
+      const verbose = flagBool(flags, 'verbose') || flagBool(flags, 'full');
+      const maxBytes = parsePositiveIntFlag(flagStr(flags, 'max-bytes'), 'max-bytes');
+      const brief = agent.getAuthoritativeBrief(flagList(flags, 'paths'), {
+        verbose,
+        ...(maxBytes !== undefined ? { maxBytes } : {})
+      });
       printOutput(asJson ? { brief } : brief, asJson);
       return 0;
     }
@@ -3497,7 +3502,28 @@ async function executeCliCommand(parsed: ParsedArgs): Promise<number> {
     }
 
     case 'mcp': {
-      const server = new NumberOneMcpServer(agent);
+      const rawProfile = (flagStr(flags, 'profile') ?? process.env.N1_MCP_PROFILE ?? 'full').trim().toLowerCase();
+      const profile = rawProfile === 'slim' ? 'slim' : 'full';
+      const autoWorkspace =
+        flagBool(flags, 'auto-workspace') ||
+        process.env.N1_MCP_AUTO_WORKSPACE === '1' ||
+        process.env.N1_MCP_AUTO_WORKSPACE === 'true';
+      const allowWorkspaceOverride =
+        autoWorkspace ||
+        flagBool(flags, 'allow-workspace-override') ||
+        process.env.N1_MCP_ALLOW_WORKSPACE_OVERRIDE === '1';
+      const verbose = flagBool(flags, 'verbose') || flagBool(flags, 'full-payloads');
+      const prettyJson = flagBool(flags, 'pretty');
+      const maxBytesRaw = flagStr(flags, 'max-bytes') ?? process.env.N1_MCP_MAX_BYTES;
+      const maxResponseBytes = parsePositiveIntFlag(maxBytesRaw, 'max-bytes');
+      const server = new NumberOneMcpServer(agent, {
+        profile,
+        compactResponses: !verbose,
+        ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
+        autoWorkspace,
+        allowWorkspaceOverride,
+        prettyJson
+      });
       await server.startStdio();
       return 0;
     }

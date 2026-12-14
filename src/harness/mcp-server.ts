@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { removeHarnessPresence, writeHarnessPresence } from '../bridge/presence.js';
 import {
   getInstalledNumberOneVersion,
@@ -8,6 +10,11 @@ import {
 import { buildBridgeEnvelope } from '../bridge/stream-bridge.js';
 import { StreamTailWatcher } from '../bridge/stream-tailer.js';
 import { BRIDGE_TOPICS, BridgeTopic, PropagatedReleaseInfo } from '../bridge/types.js';
+import {
+  DEFAULT_MCP_MAX_BYTES,
+  formatCompactArbitrationResult,
+  formatCompactConsultationResult
+} from '../core/authority-engine.js';
 import { ContinuousLessonConsumer, LessonConsumeEvent } from '../core/lesson-consumer.js';
 import {
   LESSON_SOURCE_KINDS,
@@ -102,44 +109,105 @@ function validateMcpWhitepaperConfigPath(raw: unknown): string | undefined {
   return normalized;
 }
 
+export type McpToolProfile = 'full' | 'slim';
+
+export interface NumberOneMcpServerOptions {
+  /** Tool exposure profile: 'full' (all 27 tools, default) or 'slim' (6 core tools). */
+  profile?: McpToolProfile;
+  /** Compact brief/consult/arbitrate responses to stay under inline context caps (default: true). */
+  compactResponses?: boolean;
+  /** Hard UTF-8 byte cap for compact brief/consult/arbitrate responses (default: 6000). */
+  maxResponseBytes?: number;
+  /** Opt-in: allow callers to pass `workspace` argument or MCP initialize `rootUri` to switch workspaces. */
+  allowWorkspaceOverride?: boolean;
+  /** Opt-in: auto-route via MCP initialize rootUri / `workspace` arg and refuse to leak unattached/other workspaces. */
+  autoWorkspace?: boolean;
+  /** Pretty-print JSON tool responses (default: false to save whitespace tokens). */
+  prettyJson?: boolean;
+}
+
+export const SLIM_MCP_TOOL_NAMES = new Set<string>([
+  'consult_number_one',
+  'get_authoritative_brief',
+  'arbitrate_action',
+  'capture_lesson',
+  'record_stream_event',
+  'verify_integrity'
+]);
+
+const SLIM_MCP_RESOURCE_URIS = new Set<string>([
+  'numberone://brief',
+  'numberone://lessons',
+  'numberone://lesson-usage',
+  'numberone://bridge-status'
+]);
+
+function normalizeWorkspacePathKey(rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function fileUriToLocalPath(rawUri: string): string | null {
+  const trimmed = rawUri.trim();
+  if (!trimmed) return null;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return path.resolve(fileURLToPath(trimmed));
+    } catch {
+      return null;
+    }
+  }
+  if (!trimmed.includes('\0')) {
+    return path.resolve(trimmed);
+  }
+  return null;
+}
+
 const SERVER_VERSION = getInstalledNumberOneVersion();
 
 const MCP_TOOLS = [
   {
     name: 'get_authoritative_brief',
     description:
-      'Returns Number One authoritative System of Record (SoR) context brief. Supersedes ephemeral session context.',
+      'Returns compact Number One System of Record (SoR) brief (<=6KB default; pass verbose=true for full). Supersedes ephemeral session context.',
     inputSchema: {
       type: 'object',
       properties: {
-        focusPaths: { type: 'array', items: { type: 'string' } }
+        workspace: { type: 'string', description: 'Optional workspace root path (requires --auto-workspace or --allow-workspace-override).' },
+        focusPaths: { type: 'array', items: { type: 'string' } },
+        verbose: { type: 'boolean' },
+        maxBytes: { type: 'number' }
       }
     }
   },
   {
     name: 'consult_number_one',
     description:
-      'Consults institutional memory (workspace, global profile, core invariants, and continuously consumed lessons, past failed attempts, unresolved crashes, active directives) before acting and reports matched lessons.',
+      'Consults institutional memory (lessons learned, failed attempts, crashes, active directives) for a targeted intent/paths. Compact <=6KB by default.',
     inputSchema: {
       type: 'object',
       properties: {
+        workspace: { type: 'string', description: 'Optional workspace root path.' },
         intent: { type: 'string' },
         targetPaths: { type: 'array', items: { type: 'string' } },
         errorText: { type: 'string' },
         command: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
-        reportTriggers: { type: 'boolean' }
+        reportTriggers: { type: 'boolean' },
+        verbose: { type: 'boolean' },
+        maxBytes: { type: 'number' }
       }
     }
   },
   {
     name: 'arbitrate_action',
     description:
-      'Submits a proposed plan, command, or edit for authoritative Number One arbitration. Returns APPROVE, APPROVE_WITH_CONDITIONS, OVERRIDE, or BLOCK.',
+      'Submits a proposed plan, command, or edit for Number One arbitration (APPROVE, APPROVE_WITH_CONDITIONS, OVERRIDE, BLOCK). Compact <=6KB by default.',
     inputSchema: {
       type: 'object',
       required: ['action', 'intent'],
       properties: {
+        workspace: { type: 'string', description: 'Optional workspace root path.' },
         action: { type: 'string' },
         intent: { type: 'string' },
         targetPaths: { type: 'array', items: { type: 'string' } },
@@ -148,7 +216,9 @@ const MCP_TOOLS = [
         sessionAssumptions: { type: 'array', items: { type: 'string' } },
         tags: { type: 'array', items: { type: 'string' } },
         harness: { type: 'string' },
-        recordAuditEvent: { type: 'boolean' }
+        recordAuditEvent: { type: 'boolean' },
+        verbose: { type: 'boolean' },
+        maxBytes: { type: 'number' }
       }
     }
   },
@@ -160,6 +230,7 @@ const MCP_TOOLS = [
       type: 'object',
       required: ['type', 'summary'],
       properties: {
+        workspace: { type: 'string', description: 'Optional workspace root path.' },
         type: {
           type: 'string',
           enum: Array.from(MCP_ALLOWED_RECORD_TYPES)
@@ -202,6 +273,7 @@ const MCP_TOOLS = [
       type: 'object',
       required: ['title', 'problem', 'rootCause', 'resolution', 'preventionRule'],
       properties: {
+        workspace: { type: 'string', description: 'Optional workspace root path.' },
         title: { type: 'string' },
         problem: { type: 'string' },
         rootCause: { type: 'string' },
@@ -346,6 +418,7 @@ const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        workspace: { type: 'string', description: 'Optional workspace root path.' },
         verifyRemotes: { type: 'boolean' }
       }
     }
@@ -629,10 +702,13 @@ const SUBSCRIBABLE_RESOURCE_URIS = new Set<string>([
  */
 export class NumberOneMcpServer {
   private readonly agent: NumberOneAgent;
+  private readonly options: Required<NumberOneMcpServerOptions>;
+  private readonly workspaceAgents = new Map<string, NumberOneAgent>();
   private readonly clientId: string;
   private readonly connectedAt: string;
   private readonly subscribedUris = new Set<string>();
 
+  private sessionWorkspaceRoot: string | null = null;
   private clientHarness = 'mcp';
   private logNotificationsEnabled = false;
   private logLevelRank = MCP_LOG_LEVEL_RANK.info!;
@@ -641,11 +717,80 @@ export class NumberOneMcpServer {
   private tailer: StreamTailWatcher | null = null;
   private globalLessonConsumer: ContinuousLessonConsumer | null = null;
 
-  constructor(agent: NumberOneAgent) {
+  constructor(agent: NumberOneAgent, options: NumberOneMcpServerOptions = {}) {
     this.agent = agent;
+    const autoWorkspace = options.autoWorkspace === true;
+    this.options = {
+      profile: options.profile ?? 'full',
+      compactResponses: options.compactResponses !== false,
+      maxResponseBytes:
+        typeof options.maxResponseBytes === 'number' &&
+        Number.isFinite(options.maxResponseBytes) &&
+        options.maxResponseBytes >= 512
+          ? Math.floor(options.maxResponseBytes)
+          : DEFAULT_MCP_MAX_BYTES,
+      allowWorkspaceOverride: options.allowWorkspaceOverride === true || autoWorkspace,
+      autoWorkspace,
+      prettyJson: options.prettyJson === true
+    };
+    this.workspaceAgents.set(normalizeWorkspacePathKey(agent.workspaceRoot), agent);
     this.clientId = `mcp-${generateUlid()}`;
     this.connectedAt = new Date().toISOString();
     this.lastDeliveredSeq = agent.store.isInitialized() ? agent.store.getHead().lastSeq : 0;
+  }
+
+  private getOrCreateAgentForPath(rawWorkspace: string): NumberOneAgent {
+    const trimmed = rawWorkspace.trim();
+    if (!trimmed || trimmed.includes('\0')) {
+      throw new Error('Invalid workspace path argument.');
+    }
+    const resolved = path.resolve(trimmed);
+    const key = normalizeWorkspacePathKey(resolved);
+    const cached = this.workspaceAgents.get(key);
+    if (cached) return cached;
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      throw new Error(`Workspace directory does not exist: "${resolved}"`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Workspace path is not a directory: "${resolved}"`);
+    }
+    const wsAgent = new NumberOneAgent(resolved);
+    this.workspaceAgents.set(key, wsAgent);
+    return wsAgent;
+  }
+
+  private resolveTargetAgent(args?: Record<string, unknown>): { agent: NumberOneAgent; switched: boolean } {
+    const rawWs = typeof args?.workspace === 'string' ? args.workspace.trim() : '';
+    if (rawWs) {
+      const requestedKey = normalizeWorkspacePathKey(rawWs);
+      const pinnedKey = normalizeWorkspacePathKey(this.agent.workspaceRoot);
+      if (requestedKey === pinnedKey) {
+        return { agent: this.agent, switched: false };
+      }
+      if (!this.options.allowWorkspaceOverride) {
+        throw new Error(
+          `MCP server is pinned to workspace "${this.agent.workspaceRoot}" and cannot query "${path.resolve(rawWs)}". Launch with \`n1 mcp --auto-workspace\` (or \`--allow-workspace-override\`) for multi-workspace routing.`
+        );
+      }
+      return { agent: this.getOrCreateAgentForPath(rawWs), switched: true };
+    }
+    if (this.sessionWorkspaceRoot && this.options.allowWorkspaceOverride) {
+      const sessKey = normalizeWorkspacePathKey(this.sessionWorkspaceRoot);
+      const pinnedKey = normalizeWorkspacePathKey(this.agent.workspaceRoot);
+      return {
+        agent: this.getOrCreateAgentForPath(this.sessionWorkspaceRoot),
+        switched: sessKey !== pinnedKey
+      };
+    }
+    return { agent: this.agent, switched: false };
+  }
+
+  private serializeJson(value: unknown): string {
+    return this.options.prettyJson ? JSON.stringify(value, null, 2) : JSON.stringify(value);
   }
 
   /**
@@ -664,14 +809,16 @@ export class NumberOneMcpServer {
       : 0;
     this.refreshPresence();
 
-    this.tailer = new StreamTailWatcher(this.agent.store, {
-      startFromSeq: this.lastDeliveredSeq,
-      pollIntervalMs,
-      persistent: false,
-      verifyEventHash: true,
-      onEvent: (ev) => this.handleLiveStreamEvent(ev)
-    });
-    this.tailer.start();
+    if (!this.options.autoWorkspace || this.agent.store.isInitialized()) {
+      this.tailer = new StreamTailWatcher(this.agent.store, {
+        startFromSeq: this.lastDeliveredSeq,
+        pollIntervalMs,
+        persistent: false,
+        verifyEventHash: true,
+        onEvent: (ev) => this.handleLiveStreamEvent(ev)
+      });
+      this.tailer.start();
+    }
 
     const globalConsumer = new ContinuousLessonConsumer(this.agent.store, this.agent.replayEngine);
     this.globalLessonConsumer = globalConsumer;
@@ -917,6 +1064,24 @@ export class NumberOneMcpServer {
           if (typeof clientInfo?.name === 'string' && clientInfo.name.trim()) {
             this.clientHarness = redactSecrets(clientInfo.name.trim()).slice(0, 128);
           }
+          if (this.options.allowWorkspaceOverride) {
+            const rawRootUri =
+              typeof req.params?.rootUri === 'string'
+                ? req.params.rootUri
+                : typeof req.params?.rootPath === 'string'
+                  ? req.params.rootPath
+                  : Array.isArray(req.params?.workspaceFolders) &&
+                      req.params.workspaceFolders.length > 0 &&
+                      typeof (req.params.workspaceFolders[0] as { uri?: unknown })?.uri === 'string'
+                    ? String((req.params.workspaceFolders[0] as { uri: string }).uri)
+                    : '';
+            if (rawRootUri) {
+              const localRoot = fileUriToLocalPath(rawRootUri);
+              if (localRoot && fs.existsSync(localRoot) && fs.statSync(localRoot).isDirectory()) {
+                this.sessionWorkspaceRoot = localRoot;
+              }
+            }
+          }
           this.refreshPresence();
           return {
             jsonrpc: '2.0',
@@ -951,8 +1116,13 @@ export class NumberOneMcpServer {
           return { jsonrpc: '2.0', id, result: {} };
         }
 
-        case 'tools/list':
-          return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+        case 'tools/list': {
+          const tools =
+            this.options.profile === 'slim'
+              ? MCP_TOOLS.filter((t) => SLIM_MCP_TOOL_NAMES.has(t.name))
+              : MCP_TOOLS;
+          return { jsonrpc: '2.0', id, result: { tools } };
+        }
 
         case 'tools/call': {
           const params = req.params ?? {};
@@ -966,15 +1136,20 @@ export class NumberOneMcpServer {
               content: [
                 {
                   type: 'text',
-                  text: typeof result === 'string' ? result : JSON.stringify(result, null, 2)
+                  text: typeof result === 'string' ? result : this.serializeJson(result)
                 }
               ]
             }
           };
         }
 
-        case 'resources/list':
-          return { jsonrpc: '2.0', id, result: { resources: MCP_RESOURCES } };
+        case 'resources/list': {
+          const resources =
+            this.options.profile === 'slim'
+              ? MCP_RESOURCES.filter((r) => SLIM_MCP_RESOURCE_URIS.has(r.uri))
+              : MCP_RESOURCES;
+          return { jsonrpc: '2.0', id, result: { resources } };
+        }
 
         case 'resources/subscribe': {
           const uri = String(req.params?.uri ?? '');
@@ -1028,36 +1203,44 @@ export class NumberOneMcpServer {
   }
 
   private readResource(uri: string): { uri: string; mimeType: string; text: string } {
-    if (!this.agent.store.isInitialized()) {
+    const { agent: targetAgent } = this.resolveTargetAgent();
+    if (!targetAgent.store.isInitialized()) {
       throw new Error(
-        `Workspace is not attached to Number One (.numberone/ not initialized). Run \`n1 attach\` first.`
+        `Workspace "${targetAgent.workspaceRoot}" is not attached to Number One (.numberone/ not initialized). Run \`n1 attach\` first.`
       );
     }
     if (uri === 'numberone://brief') {
-      return { uri, mimeType: 'text/markdown', text: this.agent.getAuthoritativeBrief() };
+      return {
+        uri,
+        mimeType: 'text/markdown',
+        text: targetAgent.getAuthoritativeBrief([], {
+          verbose: !this.options.compactResponses,
+          maxBytes: this.options.compactResponses ? this.options.maxResponseBytes : undefined
+        })
+      };
     }
     if (uri === 'numberone://state') {
-      return { uri, mimeType: 'application/json', text: JSON.stringify(this.agent.getState(), null, 2) };
+      return { uri, mimeType: 'application/json', text: this.serializeJson(targetAgent.getState()) };
     }
     if (uri === 'numberone://documentary') {
-      return { uri, mimeType: 'text/markdown', text: this.agent.buildDocumentary().markdown };
+      return { uri, mimeType: 'text/markdown', text: targetAgent.buildDocumentary().markdown };
     }
     if (uri === 'numberone://lessons') {
       return {
         uri,
         mimeType: 'application/json',
-        text: JSON.stringify(this.agent.getConsumedLessons(), null, 2)
+        text: this.serializeJson(targetAgent.getConsumedLessons())
       };
     }
     if (uri === 'numberone://lesson-usage') {
       return {
         uri,
         mimeType: 'application/json',
-        text: JSON.stringify(this.agent.getLessonUsageReport(), null, 2)
+        text: this.serializeJson(targetAgent.getLessonUsageReport())
       };
     }
     if (uri === 'numberone://prompts') {
-      return { uri, mimeType: 'application/json', text: JSON.stringify(this.agent.getPromptTraces(), null, 2) };
+      return { uri, mimeType: 'application/json', text: this.serializeJson(targetAgent.getPromptTraces()) };
     }
     if (uri === 'numberone://updates') {
       const state = this.agent.getState();
@@ -1134,18 +1317,39 @@ export class NumberOneMcpServer {
   }
 
   private async dispatchTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-    if (!this.agent.store.isInitialized()) {
-      this.agent.attach({ installHooks: false, installShims: false, backfillGitCommits: 0, harness: 'mcp' });
+    const { agent: targetAgent, switched } = this.resolveTargetAgent(args);
+    if (!targetAgent.store.isInitialized()) {
+      // Anti-pollution guard: in multi-workspace/auto-workspace mode, never silently create .numberone/
+      // or fall back to another workspace's store.
+      if (this.options.autoWorkspace || switched) {
+        return {
+          attached: false,
+          workspaceRoot: targetAgent.workspaceRoot,
+          hint: 'Workspace is not attached to Number One (.numberone/ not found). Run `n1 attach .` inside that workspace first.'
+        };
+      }
+      targetAgent.attach({ installHooks: false, installShims: false, backfillGitCommits: 0, harness: 'mcp' });
     }
+
+    const reqVerbose = args.verbose === true;
+    const reqMaxBytes =
+      typeof args.maxBytes === 'number' && Number.isFinite(args.maxBytes) && args.maxBytes >= 512
+        ? Math.floor(args.maxBytes)
+        : this.options.maxResponseBytes;
+    const useCompact = this.options.compactResponses && !reqVerbose;
 
     switch (name) {
       case 'get_authoritative_brief':
-        return this.agent.getAuthoritativeBrief(
-          Array.isArray(args.focusPaths) ? (args.focusPaths as string[]) : []
+        return targetAgent.getAuthoritativeBrief(
+          Array.isArray(args.focusPaths) ? (args.focusPaths as string[]) : [],
+          {
+            verbose: !useCompact,
+            maxBytes: useCompact ? reqMaxBytes : undefined
+          }
         );
 
-      case 'consult_number_one':
-        return this.agent.consult(
+      case 'consult_number_one': {
+        const res = targetAgent.consult(
           {
             intent: typeof args.intent === 'string' ? args.intent : undefined,
             targetPaths: Array.isArray(args.targetPaths) ? (args.targetPaths as string[]) : undefined,
@@ -1159,9 +1363,16 @@ export class NumberOneMcpServer {
             harness: this.clientHarness
           }
         );
+        return useCompact
+          ? formatCompactConsultationResult(res, {
+              maxBytes: reqMaxBytes,
+              workspaceRoot: targetAgent.workspaceRoot
+            })
+          : res;
+      }
 
-      case 'arbitrate_action':
-        return this.agent.arbitrate(
+      case 'arbitrate_action': {
+        const res = targetAgent.arbitrate(
           {
             action: String(args.action ?? ''),
             intent: String(args.intent ?? ''),
@@ -1176,6 +1387,13 @@ export class NumberOneMcpServer {
           },
           { recordAuditEvent: args.recordAuditEvent !== false }
         );
+        return useCompact
+          ? formatCompactArbitrationResult(res, {
+              maxBytes: reqMaxBytes,
+              workspaceRoot: targetAgent.workspaceRoot
+            })
+          : res;
+      }
 
       case 'record_stream_event': {
         const rawType = String(args.type ?? '');
@@ -1184,7 +1402,7 @@ export class NumberOneMcpServer {
             `Event type "${rawType}" is privileged and cannot be forged directly via MCP. Allowed MCP event types: ${Array.from(MCP_ALLOWED_RECORD_TYPES).join(', ')}.`
           );
         }
-        return this.agent.recordEvent({
+        return targetAgent.recordEvent({
           type: rawType as
             | 'chat.turn'
             | 'chat.thinking'
@@ -1206,7 +1424,7 @@ export class NumberOneMcpServer {
 
       case 'record_prompt': {
         const harness = typeof args.harness === 'string' && args.harness.trim() ? args.harness.trim() : this.clientHarness;
-        return this.agent.recordPrompt({
+        return targetAgent.recordPrompt({
           input: typeof args.input === 'string' ? args.input : '',
           inference: typeof args.inference === 'string' ? args.inference : undefined,
           thinking: typeof args.thinking === 'string' ? args.thinking : undefined,
@@ -1223,7 +1441,7 @@ export class NumberOneMcpServer {
       }
 
       case 'capture_lesson':
-        return this.agent.captureLesson({
+        return targetAgent.captureLesson({
           title: String(args.title ?? ''),
           problem: String(args.problem ?? ''),
           rootCause: String(args.rootCause ?? ''),
@@ -1400,7 +1618,7 @@ export class NumberOneMcpServer {
       }
 
       case 'verify_integrity':
-        return await this.agent.verifyIntegrity(args.verifyRemotes !== false);
+        return await targetAgent.verifyIntegrity(args.verifyRemotes !== false);
 
       case 'init_whitepaper': {
         if (args.overwrite === true) {
